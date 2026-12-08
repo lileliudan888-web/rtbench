@@ -1,0 +1,890 @@
+#!/usr/bin/env python3
+"""
+qrtbench — QNX RTBench host CLI (Python 3, stdlib only).
+
+Cross-compiles the C probe for QNX 8.0, boots it in QEMU, runs the
+determinism benchmark suite inside the guest, and produces a PASS/FAIL
+report (Markdown + self-contained HTML with SVG histograms).
+
+    qrtbench doctor                      # check host: qcc, mkqnximage, qemu, license
+    qrtbench build [--scenarios ...]     # cross-compile probe, build QEMU image
+    qrtbench run [--quick]               # boot QEMU, collect results, write report
+    qrtbench report [--input FILE]       # regenerate report from saved results
+
+All QNX toolchain commands run with HOME=/root, because the QNX license
+lives in /root/.qnx/license/ (with HOME=/home/hatch qcc refuses to work:
+"You don't have a valid license").
+
+QEMU runs under TCG on this host (no /dev/kvm). Absolute latency numbers
+are therefore inflated and noisy; the report stresses distributions and
+relative comparisons (load vs no-load, priority inheritance vs plain mutex)
+and labels every absolute number with the TCG caveat.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(ROOT, "qrtbench.json")
+QNX_ROOT = "/home/hatch/qnx800"
+QNX_ENV_SH = os.path.join(QNX_ROOT, "qnxsdp-env.sh")
+LICENSE_DIR = "/root/.qnx/license"
+
+DEFAULT_CONFIG = {
+    "qnx_root": QNX_ROOT,
+    "qemu": "qemu-system-x86_64",
+    "guest_ram_mb": 512,
+    "guest_cpus": 1,
+    "image_dir": "image",
+    "results_dir": "results",
+    "reports_dir": "reports",
+    "run_timeout_s": 420,
+    "scenarios": "timer,msg,priority,load",
+    "period_us": 1000,
+    "iters": 10000,
+    "m4_iters": 4000,
+    "trials": 20,
+    "irq_iters": 2000,
+    "thresholds": {
+        "timer_p99_us": 2000,
+        # A handful of >period samples happen under TCG (rare host stalls);
+        # the timer verdict therefore allows a small miss rate instead of
+        # demanding absolute zero. 0.1% still fails the 1 ms pathology
+        # (98% misses) and any systematic lateness.
+        "timer_max_miss_rate": 0.001,
+        "msg_p99_us": 1000,
+        "priority_pi_ratio": 0.5,
+        "priority_plain_min_us": 50000,
+        "load_p99_ratio": 2.0,
+        # M5: interrupt wakeup jitter (inter-wakeup interval minus the
+        # nominal RTC period). The threshold is generous; it exists to
+        # catch a broken interrupt path, not to grade QNX.
+        "irq_p99_us": 1000,
+    },
+}
+
+
+# ----------------------------------------------------------------------
+# config
+# ----------------------------------------------------------------------
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE) as f:
+                user = json.load(f)
+            cfg.update(user)
+            # deep-merge thresholds so a partial override keeps defaults
+            if "thresholds" in user:
+                th = dict(DEFAULT_CONFIG["thresholds"])
+                th.update(user["thresholds"])
+                cfg["thresholds"] = th
+        except (OSError, ValueError) as e:
+            print(f"qrtbench: warning: ignoring bad config {CONFIG_FILE}: {e}",
+                  file=sys.stderr)
+    return cfg
+
+
+def probe_args(cfg, overrides):
+    """Effective probe arguments: CLI overrides win over config defaults."""
+    args = {
+        "scenarios": overrides.get("scenarios") or cfg["scenarios"],
+        "period_us": overrides.get("period_us") or cfg["period_us"],
+        "iters": overrides.get("iters") or cfg["iters"],
+        "m4_iters": overrides.get("m4_iters") or cfg["m4_iters"],
+        "trials": overrides.get("trials") or cfg["trials"],
+        "irq_iters": overrides.get("irq_iters") or cfg["irq_iters"],
+    }
+    if overrides.get("quick"):
+        args["iters"] = 2000
+        args["m4_iters"] = 2000
+        args["trials"] = 5
+        args["irq_iters"] = 500
+    return args
+
+
+def probe_cmdline(args):
+    return ("/proc/boot/probe "
+            f"--scenarios={args['scenarios']} "
+            f"--period-us={args['period_us']} "
+            f"--iters={args['iters']} "
+            f"--m4-iters={args['m4_iters']} "
+            f"--trials={args['trials']} "
+            f"--irq-iters={args['irq_iters']}")
+
+
+# ----------------------------------------------------------------------
+# toolchain helpers (all run with HOME=/root so the license is found)
+# ----------------------------------------------------------------------
+
+def tool_env():
+    env = dict(os.environ)
+    env["HOME"] = "/root"
+    return env
+
+
+def run_tool(cmd, cwd=None, capture=True):
+    """Run a shell command with the QNX env sourced and HOME=/root."""
+    full = f'source "{QNX_ENV_SH}" >/dev/null 2>&1; {cmd}'
+    if capture:
+        return subprocess.run(["bash", "-c", full], cwd=cwd, env=tool_env(),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True)
+    return subprocess.run(["bash", "-c", full], cwd=cwd, env=tool_env())
+
+
+def tool_available(name):
+    return shutil.which(name) is not None
+
+
+# ----------------------------------------------------------------------
+# doctor
+# ----------------------------------------------------------------------
+
+def cmd_doctor(cfg):
+    checks = []  # (name, status, detail)  status in OK/FAIL/WARN/INFO
+
+    checks.append(("python", "OK" if sys.version_info >= (3, 9) else "FAIL",
+                   sys.version.split()[0]))
+
+    r = run_tool("qcc -V")
+    # NOTE: qcc -V prints the target list to stderr, exit code 0.
+    combined = r.stdout + r.stderr
+    ok = r.returncode == 0 and "gcc_ntox86_64" in combined
+    checks.append(("qcc (HOME=/root)", "OK" if ok else "FAIL",
+                   "gcc 12.2.0, gcc_ntox86_64" if ok else
+                   (combined.strip().splitlines() or ["qcc failed"])[-1]))
+
+    r = run_tool("mkqnximage --help")
+    checks.append(("mkqnximage", "OK" if r.returncode == 0 else "FAIL",
+                   "found" if r.returncode == 0 else "not runnable"))
+
+    # NOTE: `mkifs -h` hangs waiting on stdin — probe it via `command -v`.
+    r = run_tool("command -v mkifs")
+    checks.append(("mkifs", "OK" if r.returncode == 0 else "FAIL",
+                   r.stdout.strip() if r.returncode == 0 else "not found"))
+
+    qemu = cfg["qemu"]
+    if tool_available(qemu):
+        r = subprocess.run([qemu, "--version"], stdout=subprocess.PIPE,
+                           text=True)
+        ver = r.stdout.splitlines()[0] if r.stdout else "?"
+        checks.append(("qemu", "OK", ver))
+    else:
+        checks.append(("qemu", "FAIL", f"{qemu} not found"))
+
+    kvm = os.path.exists("/dev/kvm")
+    checks.append(("/dev/kvm", "INFO",
+                   "present — KVM acceleration available" if kvm
+                   else "absent — QEMU will run under TCG (slow, noisy)"))
+
+    try:
+        with open("/proc/meminfo") as f:
+            mem = {}
+            for line in f:
+                k, v = line.split(":", 1)
+                mem[k.strip()] = int(v.split()[0])  # kB
+        avail_mb = mem.get("MemAvailable", 0) // 1024
+        checks.append(("host RAM available",
+                       "OK" if avail_mb >= 1024 else "WARN",
+                       f"{avail_mb} MB free (guest needs "
+                       f"{cfg['guest_ram_mb']} MB)"))
+    except OSError:
+        checks.append(("host RAM available", "WARN", "could not read"))
+
+    st = shutil.disk_usage(ROOT)
+    free_gb = st.free / 1e9
+    checks.append(("disk free", "OK" if free_gb >= 10 else "WARN",
+                   f"{free_gb:.1f} GB"))
+
+    lic = os.path.join(LICENSE_DIR, "licenses")
+    checks.append(("QNX license",
+                   "OK" if os.path.exists(lic) else "FAIL",
+                   lic if os.path.exists(lic) else "not found — "
+                   "activate the QNX Everywhere license first"))
+
+    failed = 0
+    print(f"{'check':<22}{'status':<7}detail")
+    print("-" * 70)
+    for name, status, detail in checks:
+        print(f"{name:<22}{status:<7}{detail}")
+        if status == "FAIL":
+            failed += 1
+    print("-" * 70)
+    if failed:
+        print(f"doctor: {failed} check(s) FAILED")
+        return 1
+    print("doctor: all required checks passed")
+    return 0
+
+
+# ----------------------------------------------------------------------
+# build
+# ----------------------------------------------------------------------
+
+def image_paths(cfg):
+    image_dir = os.path.join(ROOT, cfg["image_dir"])
+    return {
+        "image_dir": image_dir,
+        "local_options": os.path.join(image_dir, "local", "options"),
+        "ifs_files": os.path.join(image_dir, "local", "snippets",
+                                  "ifs_files.custom"),
+        "post_start": os.path.join(image_dir, "local", "snippets",
+                                   "post_start.custom"),
+        "args_file": os.path.join(image_dir, ".qrtbench_args"),
+        "probe": os.path.join(image_dir, "probe"),
+        "disk": os.path.join(image_dir, "output", "disk-qemu"),
+    }
+
+
+def ensure_image_project(cfg):
+    """Create the mkqnximage project dir on first use; set 1 CPU / 512 MB."""
+    p = image_paths(cfg)
+    if os.path.exists(p["local_options"]):
+        return True
+    os.makedirs(p["image_dir"], exist_ok=True)
+    print(f"qrtbench: creating mkqnximage project in {p['image_dir']} ...")
+    r = run_tool("mkqnximage --type=qemu --build --noprompt",
+                 cwd=p["image_dir"])
+    if r.returncode != 0 or not os.path.exists(p["local_options"]):
+        print("qrtbench: mkqnximage failed to create the project:",
+              (r.stderr or r.stdout).strip()[-500:], file=sys.stderr)
+        return False
+    # Tighten the guest: 1 vCPU (determinism + affinity pinning), 512 MB.
+    with open(p["local_options"]) as f:
+        text = f.read()
+    text = text.replace("OPT_CPU='2'", "OPT_CPU='1'")
+    text = text.replace("OPT_RAM='1G'", "OPT_RAM='512M'")
+    with open(p["local_options"], "w") as f:
+        f.write(text)
+    return True
+
+
+def cmd_build(cfg, overrides):
+    args = probe_args(cfg, overrides)
+    p = image_paths(cfg)
+    probe_src = os.path.join(ROOT, "probe", "probe.c")
+
+    if not os.path.exists(probe_src):
+        print(f"qrtbench: missing {probe_src}", file=sys.stderr)
+        return 1
+
+    # 0. The image project dir must exist before qcc can write into it.
+    if not ensure_image_project(cfg):
+        return 1
+
+    # 1. Cross-compile the probe.
+    print("qrtbench: compiling probe.c with qcc ...")
+    r = run_tool(f"qcc -O2 -Wall -o \"{p['probe']}\" \"{probe_src}\"",
+                 cwd=ROOT)
+    if r.returncode != 0 or not os.path.exists(p["probe"]):
+        print("qrtbench: qcc failed:\n" + (r.stderr or r.stdout),
+              file=sys.stderr)
+        return 1
+    print(f"qrtbench: probe built ({os.path.getsize(p['probe'])} bytes)")
+
+    # 2. Write the snippets (project dir already exists).
+    with open(p["ifs_files"], "w") as f:
+        f.write("# qrtbench: files added to the IFS image\n")
+        f.write(f"probe={p['probe']}\n")
+    with open(p["post_start"], "w") as f:
+        f.write("# qrtbench: run the probe at the end of system startup\n")
+        f.write(probe_cmdline(args) + "\n")
+    with open(p["args_file"], "w") as f:
+        json.dump(args, f, indent=2)
+
+    # 3. (Re)build the image. --clean forces a rebuild so a changed probe
+    #    binary is always picked up (mkqnximage otherwise caches).
+    print("qrtbench: building QEMU image with mkqnximage ...")
+    r = run_tool("mkqnximage --type=qemu --build --clean --noprompt",
+                 cwd=p["image_dir"])
+    if r.returncode != 0 or not os.path.exists(p["disk"]):
+        print("qrtbench: mkqnximage build failed:\n" +
+              (r.stderr or r.stdout)[-2000:], file=sys.stderr)
+        return 1
+    # Sanity: the probe really is inside the generated buildfile.
+    with open(os.path.join(p["image_dir"], "output", "build",
+                           "ifs.build")) as f:
+        if "probe=" not in f.read():
+            print("qrtbench: probe missing from generated ifs.build",
+                  file=sys.stderr)
+            return 1
+    size_mb = os.path.getsize(p["disk"]) / 1e6
+    print(f"qrtbench: image ready: {p['disk']} ({size_mb:.0f} MB)")
+    print("qrtbench: baked probe command: " + probe_cmdline(args))
+    return 0
+
+
+def baked_args(cfg):
+    p = image_paths(cfg)
+    try:
+        with open(p["args_file"]) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def probe_stale(cfg):
+    """True when probe/probe.c changed since the probe was last built.
+    Without this, `run` would keep booting a stale probe binary whenever
+    the source changed but the arguments did not (this masked a real
+    probe fix during development)."""
+    p = image_paths(cfg)
+    src = os.path.join(ROOT, "probe", "probe.c")
+    try:
+        if not os.path.exists(p["probe"]):
+            return True
+        return os.path.getmtime(src) > os.path.getmtime(p["probe"])
+    except OSError:
+        return True
+
+
+# ----------------------------------------------------------------------
+# run
+# ----------------------------------------------------------------------
+
+def cmd_run(cfg, overrides):
+    args = probe_args(cfg, overrides)
+    p = image_paths(cfg)
+    timeout = cfg["run_timeout_s"]
+
+    # Rebuild if the image is missing, the baked args differ, or the
+    # probe source changed since the last build.
+    if (not os.path.exists(p["disk"]) or baked_args(cfg) != args
+            or probe_stale(cfg)):
+        print("qrtbench: (re)building image for the requested arguments ...")
+        if cmd_build(cfg, overrides) != 0:
+            return 1
+
+    qemu = cfg["qemu"]
+    cmd = [qemu, "-machine", "pc", "-cpu", "max",
+           "-smp", str(cfg["guest_cpus"]), "-m", str(cfg["guest_ram_mb"]),
+           "-drive", f"file={p['disk']},format=raw,if=ide",
+           "-display", "none", "-serial", "stdio",
+           "-monitor", "none", "-no-reboot"]
+    kvm = os.path.exists("/dev/kvm")
+    if kvm:
+        cmd.insert(cmd.index("-cpu"), "-enable-kvm")
+    nice = cfg.get("qemu_nice", 0)
+    if nice:
+        cmd = ["nice", "-n", str(nice)] + cmd
+
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    results_dir = os.path.join(ROOT, cfg["results_dir"])
+    os.makedirs(results_dir, exist_ok=True)
+    results_path = os.path.join(results_dir, f"run-{stamp}.json")
+    log_path = os.path.join(results_dir, f"run-{stamp}.log")
+
+    print(f"qrtbench: booting QEMU ({'KVM' if kvm else 'TCG'}, "
+          f"{cfg['guest_cpus']} vCPU, {cfg['guest_ram_mb']} MB RAM) ...")
+    print(f"qrtbench: serial log -> {log_path}")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            errors="replace", bufsize=1)
+
+    lines = []
+    done = threading.Event()
+    eof = threading.Event()
+
+    def reader():
+        try:
+            for line in proc.stdout:
+                lines.append(line)
+                if line.startswith("QRTBENCH"):
+                    print("  " + line.rstrip())
+                if "QRTBENCH-DONE" in line:
+                    done.set()
+        finally:
+            eof.set()
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if done.is_set():
+            break
+        if eof.is_set() or proc.poll() is not None:
+            break
+        time.sleep(0.5)
+    timed_out = not done.is_set() and time.time() >= deadline
+
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    with open(log_path, "w") as f:
+        f.writelines(lines)
+
+    env, results, errors = {}, {}, []
+    for line in lines:
+        if line.startswith("QRTBENCH-JSON "):
+            try:
+                obj = json.loads(line[len("QRTBENCH-JSON "):])
+            except ValueError:
+                continue
+            if obj.get("type") == "env":
+                env = obj
+            elif obj.get("type") == "result":
+                results[obj["scenario"]] = obj
+            elif obj.get("type") == "error":
+                errors.append(obj)
+
+    status = "ok" if done.is_set() else ("timeout" if timed_out else "failed")
+    record = {
+        "timestamp": stamp,
+        "status": status,
+        "qemu_mode": "KVM" if kvm else "TCG",
+        "guest_ram_mb": cfg["guest_ram_mb"],
+        "guest_cpus": cfg["guest_cpus"],
+        "probe_args": args,
+        "qemu_cmd": " ".join(cmd),
+        "env": env,
+        "results": results,
+        "errors": errors,
+    }
+    with open(results_path, "w") as f:
+        json.dump(record, f, indent=2)
+
+    print(f"qrtbench: run status: {status}")
+    print(f"qrtbench: scenarios collected: "
+          f"{', '.join(sorted(results)) or '(none)'}")
+    if errors:
+        print(f"qrtbench: {len(errors)} scenario error(s): " +
+              "; ".join(e.get("scenario", "?") + ": " +
+                        e.get("message", "?") for e in errors))
+    print(f"qrtbench: results -> {results_path}")
+    if status != "ok":
+        print("qrtbench: no QRTBENCH-DONE seen — see the serial log "
+              f"{log_path}")
+        return 2
+
+    return cmd_report(cfg, {"input": results_path})
+
+
+# ----------------------------------------------------------------------
+# report
+# ----------------------------------------------------------------------
+
+def verdicts(cfg, record):
+    """Return (overall_pass, {scenario: (verdict, reason)})."""
+    th = cfg["thresholds"]
+    res = record.get("results", {})
+    out = {}
+
+    # Scenarios the run actually asked for (probe_args.scenarios,
+    # e.g. "timer,msg,priority,load"). A scenario that was not
+    # requested is SKIPPED, not MISSING: it must not fail the
+    # overall verdict. (M5/irq is not in the default list, so every
+    # default run used to report FAIL overall even when M1-M4 all
+    # passed.) A requested scenario that collected nothing is still
+    # MISSING and still fails the run. "load" covers load_low and
+    # load_high; "priority" covers priority_plain/_pi.
+    pa = record.get("probe_args") or {}
+    if isinstance(pa, dict):
+        requested = set(
+            s.strip() for s in str(pa.get("scenarios", "")).split(",")
+            if s.strip())
+    else:
+        requested = set()
+    _req = {"timer": "timer", "msg": "msg", "irq": "irq",
+            "priority": "priority", "load_low": "load", "load_high": "load"}
+
+    def missing(key):
+        return (("SKIPPED", "not in this run's scenario list")
+                if _req[key] not in requested
+                else ("MISSING", "no result collected"))
+
+    r = res.get("timer")
+    if r is None:
+        out["timer"] = missing("timer")
+    else:
+        n = r.get("n", 0) or 0
+        miss_rate = (r.get("misses", 0) / n) if n else 1.0
+        max_rate = th.get("timer_max_miss_rate", 0.001)
+        if miss_rate <= max_rate and r.get("overruns", 0) == 0 \
+                and r.get("p99", 1e9) <= th["timer_p99_us"]:
+            out["timer"] = ("PASS", "miss rate "
+                            f"{miss_rate * 100:.3f}% (<= {max_rate * 100:.1f}%), "
+                            f"0 overruns, p99 {r['p99']:.1f} us")
+        else:
+            out["timer"] = ("FAIL", f"misses={r.get('misses')} "
+                            f"({miss_rate * 100:.3f}% > {max_rate * 100:.1f}%), "
+                            f"overruns={r.get('overruns')}, "
+                            f"p99={r.get('p99', float('nan')):.1f} us")
+
+    r = res.get("msg")
+    if r is None:
+        out["msg"] = missing("msg")
+    elif r.get("p99", 1e9) <= th["msg_p99_us"]:
+        out["msg"] = ("PASS", f"p99 {r['p99']:.1f} us")
+    else:
+        out["msg"] = ("FAIL", f"p99 {r['p99']:.1f} us exceeds "
+                      f"{th['msg_p99_us']} us")
+
+    r = res.get("irq")
+    if r is None:
+        out["irq"] = missing("irq")
+    elif r.get("p99", 1e9) <= th["irq_p99_us"]:
+        out["irq"] = ("PASS", f"interrupt wakeup jitter p99 "
+                      f"{r['p99']:.1f} us (mean {r['mean']:.1f} us); "
+                      f"wakeup period mean "
+                      f"{r.get('wakeup_period_mean_us', float('nan')):.1f} us "
+                      f"vs nominal "
+                      f"{r.get('nominal_period_us', float('nan')):.1f} us")
+    else:
+        out["irq"] = ("FAIL", f"interrupt wakeup jitter p99 "
+                      f"{r['p99']:.1f} us exceeds "
+                      f"{th['irq_p99_us']} us")
+
+    plain = res.get("priority_plain")
+    pi = res.get("priority_pi")
+    if plain is None or pi is None:
+        out["priority"] = missing("priority")
+    else:
+        ratio = (pi["mean"] / plain["mean"]) if plain["mean"] > 0 else 1e9
+        if plain["mean"] < th["priority_plain_min_us"]:
+            out["priority"] = ("FAIL", "priority inversion did not manifest "
+                               f"(plain mean {plain['mean']:.0f} us < "
+                               f"{th['priority_plain_min_us']} us) — "
+                               "test setup issue, not a QNX verdict")
+        elif ratio <= th["priority_pi_ratio"]:
+            out["priority"] = ("PASS", f"priority inheritance cut the wait "
+                               f"to {ratio:.2f}x of plain "
+                               f"({1.0 / ratio:.1f}x faster: plain "
+                               f"{plain['mean']:.0f} us -> PI "
+                               f"{pi['mean']:.0f} us)")
+        else:
+            out["priority"] = ("FAIL", f"PI wait ratio {ratio:.2f} exceeds "
+                               f"{th['priority_pi_ratio']}")
+
+    base = res.get("timer")
+    r = res.get("load_low")
+    if r is None:
+        out["load_low"] = missing("load_low")
+    elif base is None:
+        out["load_low"] = ("FAIL", "no timer baseline to compare against")
+    elif r.get("p99", 1e9) <= base["p99"] * th["load_p99_ratio"]:
+        out["load_low"] = ("PASS", f"p99 {r['p99']:.1f} us vs baseline "
+                           f"{base['p99']:.1f} us")
+    else:
+        out["load_low"] = ("FAIL", f"p99 {r['p99']:.1f} us is more than "
+                           f"{th['load_p99_ratio']}x the baseline "
+                           f"{base['p99']:.1f} us")
+
+    r = res.get("load_high")
+    if r is None:
+        out["load_high"] = missing("load_high")
+    elif base is None:
+        out["load_high"] = ("INFO", "no timer baseline to compare against")
+    else:
+        out["load_high"] = ("INFO", f"p99 {r['p99']:.1f} us vs baseline "
+                            f"{base['p99']:.1f} us "
+                            f"({r['p99'] / base['p99']:.2f}x) — "
+                            "high-priority load is expected to hurt; "
+                            "informational only, not counted")
+
+    counted = [v for k, (v, _) in out.items()
+               if k != "load_high" and v != "SKIPPED"]
+    overall = all(v == "PASS" for v in counted) and len(counted) > 0
+    return overall, out
+
+
+def fmt_us(x):
+    return f"{x:,.1f}" if x is not None else "—"
+
+
+def svg_histogram(bins, hist_min, hist_max):
+    """Inline SVG bar chart from histogram bins (linear scale)."""
+    if not bins:
+        return ""
+    w, h, pad = 480, 110, 4
+    maxc = max(bins) or 1
+    bw = w / len(bins)
+    rects = []
+    for i, c in enumerate(bins):
+        bh = (c / maxc) * (h - 24)
+        x = i * bw
+        y = h - 20 - bh
+        rects.append(
+            f'<rect x="{x:.1f}" y="{y:.1f}" width="{max(bw - 1, 1):.1f}" '
+            f'height="{max(bh, 0.5):.1f}" fill="#2563eb">'
+            f"<title>bin {i}: {c} samples</title></rect>")
+    return (
+        f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
+        f'xmlns="http://www.w3.org/2000/svg" role="img">'
+        + "".join(rects) +
+        f'<text x="0" y="{h - 6}" font-size="10" fill="#555">'
+        f"min {hist_min:.1f} us</text>"
+        f'<text x="{w}" y="{h - 6}" font-size="10" fill="#555" '
+        f'text-anchor="end">max {hist_max:.1f} us</text></svg>')
+
+
+def scenario_rows(record):
+    order = ["timer", "msg", "priority_plain", "priority_pi",
+             "load_low", "load_high", "irq"]
+    rows = []
+    for name in order:
+        r = record.get("results", {}).get(name)
+        if r is None:
+            rows.append((name, None))
+        else:
+            rows.append((name, r))
+    # any unexpected scenarios last
+    for name, r in record.get("results", {}).items():
+        if name not in order:
+            rows.append((name, r))
+    return rows
+
+
+def cmd_report(cfg, overrides):
+    results_dir = os.path.join(ROOT, cfg["results_dir"])
+    reports_dir = os.path.join(ROOT, cfg["reports_dir"])
+    os.makedirs(reports_dir, exist_ok=True)
+
+    path = overrides.get("input")
+    if path is None:
+        files = sorted(f for f in os.listdir(results_dir)
+                       if f.startswith("run-") and f.endswith(".json"))
+        if not files:
+            print("qrtbench: no saved results found — run `qrtbench run` "
+                  "first", file=sys.stderr)
+            return 1
+        path = os.path.join(results_dir, files[-1])
+    with open(path) as f:
+        record = json.load(f)
+
+    overall, verdict_map = verdicts(cfg, record)
+    stamp = record.get("timestamp", "unknown")
+    env = record.get("env", {})
+    qemu_mode = record.get("qemu_mode", "?")
+    args = record.get("probe_args", {})
+
+    md_path = os.path.join(reports_dir, f"report-{stamp}.md")
+    html_path = os.path.join(reports_dir, f"report-{stamp}.html")
+
+    # ---- Markdown ----
+    lines = []
+    lines.append(f"# QNX RTBench report — {stamp}")
+    lines.append("")
+    lines.append(f"**Verdict: {'PASS' if overall else 'FAIL'}** "
+                 f"(run status: {record.get('status', '?')})")
+    lines.append("")
+    lines.append("> **TCG caveat:** this run used QEMU software emulation "
+                 "(TCG, no KVM). Absolute latency numbers are inflated and "
+                 "noisy compared to real hardware. Trust the distributions "
+                 "and the relative comparisons (load vs no-load, priority "
+                 "inheritance vs plain mutex), not the absolute values. "
+                 "On a host with /dev/kvm, qrtbench switches to KVM "
+                 "automatically.")
+    lines.append("")
+    lines.append("## Environment")
+    lines.append("")
+    lines.append(f"- QNX: {env.get('sysname', '?')} "
+                 f"{env.get('release', '?')} ({env.get('machine', '?')})")
+    lines.append(f"- cycles/sec: {env.get('cycles_per_sec', '?'):,}"
+                 if isinstance(env.get('cycles_per_sec'), int) else
+                 f"- cycles/sec: {env.get('cycles_per_sec', '?')}")
+    lines.append(f"- clock resolution: {env.get('clock_res_ns', '?')} ns, "
+                 f"kernel tick: {env.get('tick_ns', '?')} ns, "
+                 f"guest CPUs: {env.get('ncpus', '?')}")
+    lines.append(f"- QEMU mode: {qemu_mode}, guest RAM: "
+                 f"{record.get('guest_ram_mb', '?')} MB, "
+                 f"guest CPUs: {record.get('guest_cpus', '?')}")
+    lines.append(f"- probe args: {args}")
+    lines.append("")
+    lines.append("## Results (all times in microseconds)")
+    lines.append("")
+    lines.append("| scenario | n | min | mean | p50 | p95 | p99 | max | "
+                 "misses | overruns | verdict |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    for name, r in scenario_rows(record):
+        v, reason = verdict_map.get(name, ("—", ""))
+        if r is None:
+            lines.append(f"| {name} | — | — | — | — | — | — | — | — | — | "
+                         f"{v} |")
+        else:
+            lines.append(f"| {name} | {r['n']} | {fmt_us(r['min'])} | "
+                         f"{fmt_us(r['mean'])} | {fmt_us(r['p50'])} | "
+                         f"{fmt_us(r['p95'])} | {fmt_us(r['p99'])} | "
+                         f"{fmt_us(r['max'])} | {r.get('misses', 0)} | "
+                         f"{r.get('overruns', 0)} | {v} |")
+    lines.append("")
+    lines.append("## Verdict details")
+    lines.append("")
+    for name, (v, reason) in verdict_map.items():
+        lines.append(f"- **{name}**: {v} — {reason}")
+    lines.append("")
+    lines.append("## Thresholds")
+    lines.append("")
+    for k, v in cfg["thresholds"].items():
+        lines.append(f"- `{k}`: {v}")
+    lines.append("")
+    lines.append("## Reproduce")
+    lines.append("")
+    lines.append("```")
+    lines.append(f"qrtbench run --scenarios {args.get('scenarios', '?')} "
+                 f"--period-us {args.get('period_us', '?')} "
+                 f"--iters {args.get('iters', '?')} "
+                 f"--m4-iters {args.get('m4_iters', '?')} "
+                 f"--trials {args.get('trials', '?')} "
+                 f"--irq-iters {args.get('irq_iters', '?')}")
+    lines.append("```")
+    with open(md_path, "w") as f:
+        f.write("\n".join(lines))
+
+    # ---- HTML ----
+    h = []
+    h.append("<!DOCTYPE html><html><head><meta charset='utf-8'>"
+             f"<title>QNX RTBench report {stamp}</title>"
+             "<style>body{font-family:system-ui,sans-serif;max-width:900px;"
+             "margin:2em auto;padding:0 1em;color:#111}"
+             "table{border-collapse:collapse;width:100%}"
+             "th,td{border:1px solid #ccc;padding:4px 8px;text-align:right}"
+             "th:first-child,td:first-child{text-align:left}"
+             ".pass{color:#15803d;font-weight:bold}"
+             ".fail{color:#b91c1c;font-weight:bold}"
+             ".info{color:#555}"
+             ".caveat{background:#fef9c3;border:1px solid #eab308;"
+             "padding:0.8em 1em}</style></head><body>")
+    h.append(f"<h1>QNX RTBench report — {stamp}</h1>")
+    h.append(f"<p><strong>Verdict: "
+             f"<span class='{'pass' if overall else 'fail'}'>"
+             f"{'PASS' if overall else 'FAIL'}</span></strong> "
+             f"(run status: {record.get('status', '?')})</p>")
+    h.append("<p class='caveat'><strong>TCG caveat:</strong> this run used "
+             "QEMU software emulation (TCG, no KVM). Absolute latency "
+             "numbers are inflated and noisy compared to real hardware. "
+             "Trust the distributions and the relative comparisons (load vs "
+             "no-load, priority inheritance vs plain mutex), not the "
+             "absolute values. On a host with /dev/kvm, qrtbench switches "
+             "to KVM automatically.</p>")
+    h.append("<h2>Environment</h2><ul>")
+    h.append(f"<li>QNX: {env.get('sysname', '?')} "
+             f"{env.get('release', '?')} ({env.get('machine', '?')})</li>")
+    h.append(f"<li>cycles/sec: {env.get('cycles_per_sec', '?')}</li>")
+    h.append(f"<li>clock resolution: {env.get('clock_res_ns', '?')} ns, "
+             f"kernel tick: {env.get('tick_ns', '?')} ns, guest CPUs: "
+             f"{env.get('ncpus', '?')}</li>")
+    h.append(f"<li>QEMU mode: {qemu_mode}, guest RAM: "
+             f"{record.get('guest_ram_mb', '?')} MB, guest CPUs: "
+             f"{record.get('guest_cpus', '?')}</li>")
+    h.append(f"<li>probe args: {args}</li></ul>")
+    h.append("<h2>Results (microseconds)</h2>")
+    h.append("<table><tr><th>scenario</th><th>n</th><th>min</th>"
+             "<th>mean</th><th>p50</th><th>p95</th><th>p99</th><th>max</th>"
+             "<th>misses</th><th>overruns</th><th>verdict</th></tr>")
+    for name, r in scenario_rows(record):
+        v, _ = verdict_map.get(name, ("—", ""))
+        cls = "pass" if v == "PASS" else ("fail" if v == "FAIL" else "info")
+        if r is None:
+            h.append(f"<tr><td>{name}</td><td colspan='9'>no data</td>"
+                     f"<td class='{cls}'>{v}</td></tr>")
+        else:
+            h.append(f"<tr><td>{name}</td><td>{r['n']}</td>"
+                     f"<td>{fmt_us(r['min'])}</td><td>{fmt_us(r['mean'])}</td>"
+                     f"<td>{fmt_us(r['p50'])}</td><td>{fmt_us(r['p95'])}</td>"
+                     f"<td>{fmt_us(r['p99'])}</td><td>{fmt_us(r['max'])}</td>"
+                     f"<td>{r.get('misses', 0)}</td>"
+                     f"<td>{r.get('overruns', 0)}</td>"
+                     f"<td class='{cls}'>{v}</td></tr>")
+    h.append("</table>")
+    h.append("<h2>Latency histograms</h2>")
+    for name, r in scenario_rows(record):
+        if r is None:
+            continue
+        h.append(f"<h3>{name}</h3>")
+        h.append(svg_histogram(r.get("hist_bins", []),
+                               r.get("hist_min", 0), r.get("hist_max", 0)))
+    h.append("<h2>Verdict details</h2><ul>")
+    for name, (v, reason) in verdict_map.items():
+        cls = "pass" if v == "PASS" else ("fail" if v == "FAIL" else "info")
+        h.append(f"<li><strong>{name}</strong>: "
+                 f"<span class='{cls}'>{v}</span> — {reason}</li>")
+    h.append("</ul></body></html>")
+    with open(html_path, "w") as f:
+        f.write("\n".join(h))
+
+    print(f"qrtbench: verdict: {'PASS' if overall else 'FAIL'}")
+    for name, (v, reason) in verdict_map.items():
+        print(f"  {name:<16} {v:<8} {reason}")
+    print(f"qrtbench: report -> {md_path}")
+    print(f"qrtbench: report -> {html_path}")
+    return 0 if overall else 1
+
+
+# ----------------------------------------------------------------------
+# main
+# ----------------------------------------------------------------------
+
+def main(argv=None):
+    cfg = load_config()
+    parser = argparse.ArgumentParser(
+        prog="qrtbench",
+        description="QNX RTBench — determinism benchmark harness for "
+                    "QNX 8.0 under QEMU.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("doctor", help="check host toolchain and license")
+
+    p_build = sub.add_parser("build", help="compile probe, build QEMU image")
+    p_build.add_argument("--scenarios", default=None)
+    p_build.add_argument("--period-us", type=int, default=None)
+    p_build.add_argument("--iters", type=int, default=None)
+    p_build.add_argument("--m4-iters", type=int, default=None)
+    p_build.add_argument("--trials", type=int, default=None)
+    p_build.add_argument("--irq-iters", type=int, default=None)
+    p_build.add_argument("--quick", action="store_true")
+
+    p_run = sub.add_parser("run", help="boot QEMU, run benchmarks, report")
+    p_run.add_argument("--scenarios", default=None)
+    p_run.add_argument("--period-us", type=int, default=None)
+    p_run.add_argument("--iters", type=int, default=None)
+    p_run.add_argument("--m4-iters", type=int, default=None)
+    p_run.add_argument("--trials", type=int, default=None)
+    p_run.add_argument("--irq-iters", type=int, default=None)
+    p_run.add_argument("--quick", action="store_true")
+    p_run.add_argument("--timeout", type=int, default=None)
+    p_run.add_argument("--nice", type=int, default=None,
+                       help="host nice level for QEMU (negative = higher "
+                            "host priority, needs root)")
+    p_run.add_argument("--no-report", action="store_true")
+
+    p_report = sub.add_parser("report", help="regenerate report from results")
+    p_report.add_argument("--input", default=None)
+
+    args = parser.parse_args(argv)
+    overrides = {k: getattr(args, k, None)
+                 for k in ("scenarios", "period_us", "iters", "m4_iters",
+                           "trials", "quick", "irq_iters")}
+    overrides = {k: v for k, v in overrides.items() if v is not None}
+
+    if args.cmd == "doctor":
+        return cmd_doctor(cfg)
+    if args.cmd == "build":
+        return cmd_build(cfg, overrides)
+    if args.cmd == "run":
+        if getattr(args, "timeout", None):
+            cfg["run_timeout_s"] = args.timeout
+        if getattr(args, "nice", None) is not None:
+            cfg["qemu_nice"] = args.nice
+        rc = cmd_run(cfg, overrides)
+        return rc
+    if args.cmd == "report":
+        return cmd_report(cfg, {"input": args.input})
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
