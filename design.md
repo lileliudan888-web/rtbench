@@ -154,7 +154,7 @@ at 50 per clock tick. Both facts matter for M1's 1 ms period and are noted in th
   `sudo apt install qemu-system-x86` (verify sudo works; if not, fall back to a user-space
   QEMU build or a different host).
 - **No `/dev/kvm`, no VMX/SVM CPU flags → no hardware virtualization. QEMU must run under TCG
-  (software emulation).** Bootlab confirms QNX 8.0 boots under TCG (~21.5 s boot, no KVM needed).
+  (software emulation).** Bootlab confirms QNX 8.0 boots under TCG with no KVM needed.
 - **Consequence for the benchmark:** absolute latency numbers under TCG are inflated and noisy
   compared to real hardware. The harness must report *distributions and relative comparisons*
   (with/without load, with/without priority inheritance) and label every absolute number with

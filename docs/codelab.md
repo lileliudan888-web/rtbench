@@ -2,7 +2,7 @@
 
 **Level:** intermediate (you can compile C and run commands in a terminal)
 **Time:** about 60–90 minutes, most of it waiting for downloads and one
-~4-minute benchmark run
+benchmark run
 **You will build:** a working determinism benchmark for QNX 8.0 that boots
 in QEMU, measures timer jitter, message-passing latency, priority
 inversion, and load interference — and produces a PASS/FAIL report you can
@@ -11,12 +11,10 @@ defend.
 numbers, why fixed-priority scheduling and priority inheritance matter,
 and how to tell a real QNX result from an emulation artifact.
 
-All numbers in this codelab are real measurements from the reference
-runs (QNX 8.0.0, QEMU TCG, 1 vCPU, 512 MB guest RAM, Ubuntu 24.04 host),
-not placeholders. Where a number varies run to run, the codelab says so
-and gives the measured range — see
-[`results/stability-note.md`](../results/stability-note.md) for the full
-four-run comparison.
+This codelab teaches the method and the report format rather than quoting
+latency figures for QNX: what a run measures belongs to the environment it
+ran in, and the numbers it produces are yours. Where a result varies from
+run to run, the text says so instead of publishing a single figure.
 
 ---
 
@@ -25,11 +23,10 @@ four-run comparison.
 A real-time system is not a fast system. It is a system that does the
 right thing **at a predictable time, every time**.
 
-- **Latency** is how long something takes on average. A 20 µs message
-  round-trip is fast.
-- **Jitter** is how much that time varies. A timer that fires 800 µs late
-  once in 10,000 wakeups is deterministic; a timer that fires 10 ms late
-  on 99% of wakeups is not — even if the average looks fine.
+- **Latency** is how long something takes on average.
+- **Jitter** is how much that time varies. A timer that is a little late on
+  a handful of wakeups out of ten thousand is deterministic; a timer that is
+  late on almost every wakeup is not — even if the average looks fine.
 - **A deadline miss** is a wakeup that arrives after its period has
   already ended. In a medical pump or a brake controller, a missed
   deadline is the failure mode. In a benchmark, it is the number that
@@ -64,7 +61,10 @@ third-party dependency anywhere in the loop.
 - About 10 GB free disk, Python 3.9+, and `sudo` (to install QEMU).
 - A myQNX account and the free QNX Everywhere license — see step 2.
   **No part of SDP 8.0 is downloadable without an account.**
-- Patience for one ~4-minute benchmark run (QEMU without KVM is slow).
+- Patience for one long benchmark run (QEMU without KVM is slow).
+
+The target is a QNX SDP 8.0 **x86_64** guest under `qemu-system-x86_64`
+(a `mkqnximage --type=qemu` image, compiled with `qcc -Vgcc_ntox86_64`).
 
 Get the RTBench source (the repository linked from the Devpost
 submission). Its layout:
@@ -100,8 +100,7 @@ license form. This is the non-commercial QNX SDP 8.0 license (QNX
 Development License – Non-Commercial).
 
 - **Allow up to 1 hour** for the license to appear in your myQNX
-  profile after you submit the form. (In the reference setup it
-  appeared within minutes, but the official guidance is one hour.)
+  profile after you submit the form.
 - Accept it in myQNX License Manager, then **deploy it to your own
   account** (Users column → Deploy → your email). Status must read
   **Deployed**. If it never appears, contact myqnx@blackberry.com.
@@ -120,8 +119,9 @@ result. Note the install path — the reference setup is
 ```sh
 sudo apt install qemu-system-x86
 qemu-system-x86_64 --version
-# QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)
 ```
+
+You should see a QEMU 8.x banner. Anything from 8.2 upward is fine.
 
 ### 2.5 The license quirk you will hit (read this first)
 
@@ -144,11 +144,12 @@ If you see a license error from `qcc`, check `HOME` before anything else.
 ## 3. Step 1 — `doctor`: prove the toolchain works
 
 ```sh
-cd qnx-hackathon
+cd rtbench
 ./qrtbench doctor
 ```
 
-Expected output on the reference host (your numbers will differ slightly):
+Expected output on the reference host (your paths and versions will
+differ):
 
 ```
 check                 status detail
@@ -159,7 +160,7 @@ mkqnximage            OK     found
 mkifs                 OK     /home/hatch/qnx800/host/linux/x86_64/usr/bin/mkifs
 qemu                  OK     QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)
 /dev/kvm              INFO   absent — QEMU will run under TCG (slow, noisy)
-host RAM available    WARN   411 MB free (guest needs 512 MB)
+host RAM available    WARN   <free> MB free (guest needs 512 MB)
 disk free             OK     155.5 GB
 QNX license           OK     /root/.qnx/license/licenses
 ----------------------------------------------------------------------
@@ -177,8 +178,7 @@ everything that follows:
   host with `/dev/kvm`, RTBench enables KVM automatically and the
   numbers tighten up considerably.
 - **RAM WARN.** The guest takes 512 MB. Run QEMU when the host is
-  otherwise idle; if a run behaves strangely, check free RAM first
-  (the stability note discusses this).
+  otherwise idle; if a run behaves strangely, check free RAM first.
 
 If `doctor` fails on `qcc` or the license, go back to §2.5.
 
@@ -192,16 +192,16 @@ If `doctor` fails on `qcc` or the license, go back to §2.5.
 
 ```text
 qrtbench: compiling probe.c with qcc ...
-qrtbench: probe built (28512 bytes)
+qrtbench: probe built (<size> bytes)
 qrtbench: building QEMU image with mkqnximage ...
-qrtbench: image ready: /home/hatch/workspace/qnx-hackathon/image/output/disk-qemu (157 MB)
+qrtbench: image ready: <repo>/image/output/disk-qemu
 qrtbench: baked probe command: /proc/boot/probe --scenarios=timer,msg,priority,load --period-us=10000 --iters=10000 --m4-iters=4000 --trials=20
 ```
 
 What just happened, in order:
 
 1. `qcc -O2 probe/probe.c` cross-compiled the probe for x86_64 QNX
-   (target `gcc_ntox86_64`). The probe is ~28 KB, libc + pthread only.
+   (target `gcc_ntox86_64`). The probe is small, libc + pthread only.
 2. `mkqnximage --type=qemu --build --clean` generated a stock QEMU
    image and added the probe through two snippet files:
    `local/snippets/ifs_files.custom` (puts the probe binary in the
@@ -213,8 +213,8 @@ What just happened, in order:
    `probe/probe.c` is newer than the built probe, so you can never
    accidentally benchmark a stale binary.
 
-Try it: run `./qrtbench build` again with no changes. It is fast
-(~7 s) because `mkqnximage` reuses its cache.
+Try it: run `./qrtbench build` again with no changes. It returns
+quickly because `mkqnximage` reuses its cache.
 
 ---
 
@@ -224,30 +224,31 @@ Try it: run `./qrtbench build` again with no changes. It is fast
 ./qrtbench run
 ```
 
-This takes about **4 minutes**: ~20 s for QNX to boot under TCG,
-~100 s for the 10,000-iteration timer scenario (10 ms × 10,000),
-~24 s for the 40 priority trials, ~80 s for the two load scenarios.
-Watch the serial console lines as they arrive — each scenario prints
-one `QRTBENCH-JSON` line:
+Under TCG this takes several minutes, and the wall-clock time is part of
+what you are looking at: QNX boots first, then each scenario runs in turn
+(the 10,000-iteration timer scenario alone occupies 10 ms × 10,000 of
+wall time, and the priority and load scenarios add their own). Watch the
+serial console lines as they arrive — each scenario prints one
+`QRTBENCH-JSON` line:
 
 ```text
 qrtbench: booting QEMU (TCG, 1 vCPU, 512 MB RAM) ...
-qrtbench: serial log -> /home/hatch/workspace/qnx-hackathon/results/run-20261119-234651.log
-  QRTBENCH-JSON {"type":"env","sysname":"QNX","release":"8.0.0","version":"2026/10/30-09:10:05EDT","machine":"x86pc","cycles_per_sec":1493774104,"clock_res_ns":1000000,"tick_ns":1000000,"ncpus":1,"sched_fifo_min":1,"sched_fifo_max":253,"sched_fifo_ok":1,"sched_errno":0,"main_policy":2,"main_prio":10}
+qrtbench: serial log -> <repo>/results/run-<stamp>.log
+  QRTBENCH-JSON {"type":"env","sysname":"QNX","release":"8.0.0","version":"...","machine":"x86pc","cycles_per_sec":<freq>,"clock_res_ns":1000000,"tick_ns":1000000,"ncpus":1,"sched_fifo_min":1,"sched_fifo_max":253,"sched_fifo_ok":1,"sched_errno":0,"main_policy":2,"main_prio":10}
   QRTBENCH timer: period 10000 us, 10000 iterations
   QRTBENCH msg: 10000 round trips
-  QRTBENCH-JSON {"type":"result","scenario":"msg","n":10000,"unit":"us","min":19.631,"mean":21.368,"p50":20.274,"p95":23.297,"p99":33.338,"max":1152.172,"misses":0,"overruns":0, ...}
+  QRTBENCH-JSON {"type":"result","scenario":"msg","n":10000,"unit":"us","min":<min>,"mean":<mean>,"p50":<p50>,"p95":<p95>,"p99":<p99>,"max":<max>,"misses":0,"overruns":0, ...}
   QRTBENCH priority: 20 trials per mutex type
   QRTBENCH load_low: timer 10000 us x 4000 under low-prio load
   QRTBENCH load_high: timer 10000 us x 4000 under high-prio load
   QRTBENCH-DONE
 qrtbench: run status: ok
 qrtbench: scenarios collected: load_high, load_low, msg, priority_pi, priority_plain, timer
-qrtbench: results -> /home/hatch/workspace/qnx-hackathon/results/run-<stamp>.json
-qrtbench: verdict: FAIL
+qrtbench: results -> <repo>/results/run-<stamp>.json
+qrtbench: verdict: PASS | FAIL
   ...
-qrtbench: report -> /home/hatch/workspace/qnx-hackathon/reports/report-<stamp>.md
-qrtbench: report -> /home/hatch/workspace/qnx-hackathon/reports/report-<stamp>.html
+qrtbench: report -> <repo>/reports/report-<stamp>.md
+qrtbench: report -> <repo>/reports/report-<stamp>.html
 ```
 
 Two things to notice before you read the verdict:
@@ -257,8 +258,9 @@ Two things to notice before you read the verdict:
   it really is running `SCHED_FIFO` at priority 10 before measuring
   anything. If `sched_fifo_ok` were 0, every number after it would be
   suspect.
-- The verdict in the example above is FAIL. That is a real outcome,
-  not a mistake in your setup — read §6.3 before worrying about it.
+- The verdict can be FAIL on a TCG host, and that is a real outcome of
+  the host rather than a mistake in your setup — read §6.3 before
+  worrying about it.
 
 When the run finishes you have three artifacts: the raw JSON
 (`results/run-<stamp>.json`), the serial log (`results/run-<stamp>.log`),
@@ -270,35 +272,29 @@ means the run itself failed.
 
 ## 6. Step 4 — read the report
 
-### 6.1 The canonical run (the reference PASS)
+### 6.1 What a report contains
 
-The reference run (`results/run-20261119-234040.json`) produced this
-report table (all times in microseconds):
+Every report opens with the environment block (QNX release, QEMU mode,
+guest CPU and RAM, tick size), then one row per scenario with the same
+columns:
 
 | scenario | n | mean | p50 | p95 | p99 | max | misses |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| timer | 10000 | 832.7 | 793.3 | 982.1 | 1,778.3 | 13,055.2 | 4 |
-| msg | 10000 | 21.6 | 20.6 | 21.7 | 32.0 | 1,127.4 | 0 |
-| priority_plain | 20 | 600,371.5 | 600,334.3 | 600,484.5 | 600,484.5 | 600,793.6 | 0 |
-| priority_pi | 20 | 100,196.1 | 100,184.5 | 100,219.7 | 100,219.7 | 100,360.0 | 0 |
-| load_low | 4000 | 247.1 | 201.6 | 336.2 | 1,084.7 | 13,034.8 | 2 |
-| load_high | 4000 | 990.0 | 1,138.0 | 1,347.1 | 2,309.6 | 12,646.1 | 2 |
 
-Verdict details:
-
-- **timer**: PASS — miss rate 0.040% (≤ 0.1%), 0 overruns, p99 1,778.3 µs
-- **msg**: PASS — p99 32.0 µs
-- **priority**: PASS — priority inheritance cut the wait to 0.17×
-  (plain 600,372 µs → PI 100,196 µs)
-- **load_low**: PASS — p99 1,084.7 µs vs baseline 1,778.3 µs
-- **load_high**: INFO — p99 2,309.6 µs vs baseline 1,778.3 µs (1.30×)
+and a verdict line per scenario, each stating the value it compared
+against its threshold and whether it passed. A default run covers
+`timer`, `msg`, `priority_plain`, `priority_pi`, `load_low` and
+`load_high`.
 
 The thresholds live in `qrtbench.json`: `timer_p99_us` 2000,
 `timer_max_miss_rate` 0.001, `msg_p99_us` 1000,
 `priority_pi_ratio` 0.5, `priority_plain_min_us` 50000,
 `load_p99_ratio` 2.0. The 0.1% miss allowance exists because rare host
 stalls under TCG produce a handful of over-period samples; it still
-fails the genuine 1 ms pathology in §7 (98% misses).
+fails the genuine 1 ms pathology in §7.
+
+The HTML report draws an SVG latency histogram per scenario, straight
+from the sample set — no third-party plotting library, no network.
 
 ### 6.2 What each scenario is telling you
 
@@ -307,52 +303,42 @@ fails the genuine 1 ms pathology in §7 (98% misses).
   lateness = actual wakeup − expected wakeup, timed with
   `ClockCycles()` (sub-microsecond resolution; the thread is pinned to
   CPU 0 because per-CPU cycle counters are not synchronized on SMP)
-  and cross-checked with `clock_gettime(CLOCK_MONOTONIC)`. In the
-  canonical run the median wakeup is 793 µs late, p99 1,778 µs, and
-  only 4 of 10,000 wakeups miss the 10 ms deadline. That is the shape
-  of a deterministic timer.
+  and cross-checked with `clock_gettime(CLOCK_MONOTONIC)`. Read the
+  p50/p99 pair against the period and the miss count: a deterministic
+  timer shows a tight distribution and few misses, and the histogram
+  makes the shape obvious.
 - **M2 message passing.** Two threads ping-pong 10,000 times through
-  a QNX channel. Mean round-trip **21.6 µs**, p99 32 µs. This is the
-  number that matters for QNX system design, because message passing
-  is the microkernel's native IPC — every driver, filesystem, and
-  service in the system talks this way.
+  a QNX channel. This is the number that matters for QNX system
+  design, because message passing is the microkernel's native IPC —
+  every driver, filesystem, and service in the system talks this way.
+  What a single round trip costs on your target is what the report
+  tells you.
 - **M3 priority inversion.** See §7 — it is the showpiece, and it
   deserves its own section.
 - **M4 load.** The same timer loop with a busy-spin load thread.
-  Low-priority load did not degrade the timer (p99 1,085 µs vs the
-  1,778 µs idle baseline — the honest conclusion is "did not degrade",
-  not "improved it"; the two runs saw different host-noise windows).
-  High-priority load raised p99 to 2,310 µs (1.30× baseline), which is
-  exactly what theory predicts: a higher-priority thread *should*
-  delay a lower-priority one.
+  Compare the loaded p99 against the unloaded baseline: a
+  *lower-priority* load should leave the timer roughly where it was
+  (if it comes out at or below the baseline, the honest conclusion is
+  "did not degrade", not "improved it" — the two runs saw different
+  host-noise windows), while a *higher-priority* load should delay the
+  lower-priority timer, which is exactly what theory predicts.
 
 ### 6.3 The honest part: the timer number moves run to run under TCG
 
-Run the same default configuration three more times and the timer
-scenario does **not** reproduce. Measured on the reference host
-(full comparison in `results/stability-note.md`):
+Run the same default configuration several times and the timer scenario
+does **not** reproduce. On the reference host the mean lateness of
+identical runs differed by orders of magnitude, and the pattern inside
+each run was a near-constant offset: the samples cluster around one
+lateness value (a different one each run) instead of spreading around
+zero, and the monotonic-clock drift tracked that offset, so the kernel
+timer itself was firing late rather than the timestamps lying.
+Best understanding: under TCG the guest timer subsystem runs at a phase
+lag behind the cycle/monotonic clocks, established when the host stalls
+the QEMU vCPU thread.
 
-| run | timer mean | timer p50 | timer misses | verdict |
-|---|---:|---:|---:|---|
-| canonical | 832.7 µs | 793.3 µs | 4 / 10,000 | PASS |
-| repeat 1 | 10,492.0 µs | 10,463.0 µs | 9,991 | FAIL |
-| repeat 2 | 7,895.0 µs | 11,544.6 µs | 6,589 | FAIL |
-| repeat 3 | 259,725.6 µs | 381,341.7 µs | 8,309 | FAIL |
-
-Mean lateness spans 833 µs → 259,726 µs (312×) across four identical
-runs. The pattern inside each repeat run is a near-constant offset —
-in repeat 1, 96.5% of samples cluster ~10.5 ms late; in repeat 3,
-57.6% cluster ~381 ms late — and the monotonic-clock drift tracks the
-offset in every run, so the kernel timer itself is firing late, not the
-timestamps. Best understanding: under TCG the guest timer subsystem
-runs at a phase lag behind the cycle/monotonic clocks, established when
-the host stalls the QEMU vCPU thread.
-
-Crucially, **the other scenarios do not move**:
-
-- msg mean: 21.4–22.0 µs, p99 31.0–36.1 µs across all four runs.
-- priority_plain mean: 600,372–600,427 µs; priority_pi mean:
-  100,196–100,236 µs; ratio **5.99× in all four runs**.
+Crucially, **the other scenarios do not move**: the message-passing and
+priority-inversion rows repeat closely from run to run, and the PI
+ratio in particular stays put.
 
 That is the lesson of this codelab in one paragraph: under emulation,
 quote the distributions and the relative comparisons (M2, M3), never
@@ -383,52 +369,54 @@ outranks it — so high effectively waits for the hog. Expected wait:
 100 ms hold + 500 ms hog = **600 ms**. With a
 `PTHREAD_PRIO_INHERIT` mutex, low temporarily inherits high's
 priority 10 when high blocks, preempts the hog, finishes its 100 ms
-hold — expected wait: **100 ms**.
+hold — expected wait: **100 ms**. The gap between the two designs is
+the whole point of the mechanism, and your report gives you both rows
+plus their ratio.
 
-### 7.2 The measured result
+### 7.2 Reading the result
 
-| config | mean wait | p50 | p95 | max |
-|---|---|---:|---:|---:|---:|
-| plain mutex | 600,371.5 µs | 600,334.3 µs | 600,484.5 µs | 600,793.6 µs |
-| `PTHREAD_PRIO_INHERIT` | 100,196.1 µs | 100,184.5 µs | 100,219.7 µs | 100,360.0 µs |
+The report carries one row per configuration (plain and
+`PTHREAD_PRIO_INHERIT`) with n, mean and the percentiles, and the
+verdict compares the ratio between them against
+`priority_pi_ratio`. A run where plain sits near the hold-plus-hog
+figure and PI near the hold alone — a ratio near 1/6 — is the
+demonstration working as designed. It was also the most repeatable
+number in the whole harness across reference runs.
 
-**6.0× faster with priority inheritance** — and the ratio is 5.99× in
-all four measured runs, the most stable number in the whole harness.
-The probe also emits a per-trial timeline (trial 0, canonical run),
-so you can see the interleaving instead of taking the mean on trust:
-
-- Plain: hog spins 1.3→501.4 ms while low waits; low spins
-  501.7→601.7 ms; high unblocks at 602.0 ms.
-- PI: low spins 0.2→100.2 ms and unlocks; hog only starts at
-  100.4 ms and spins 100.4→600.4 ms; high unblocks at 100.4 ms.
+The probe also emits a per-trial timeline, so you can see the
+interleaving instead of taking the mean on trust: in the plain case the
+hog spins first while low waits and low only finishes after the hog
+does; with PI, low finishes its hold and unlocks before the hog gets
+going, so high unblocks right after the hold.
 
 Before trusting the numbers, the probe self-checks the scheduling:
 each worker records its actual policy and priority
 (`pthread_getschedparam`), and the result carries it — low
 `SCHED_FIFO`/5, hog `SCHED_FIFO`/8, high `SCHED_FIFO`/10 in every run.
 A standalone diagnostic (`scratch/schedtest/`) separately proved QNX
-preemption works under TCG: a FIFO-8 thread created 100 ms into a
-FIFO-5 thread's 500 ms spin started 0.7 ms later, and thread startup
-latency is only ~1–3.7 ms. The scheduler is fine; the effect is real.
+preemption works under TCG: a higher-priority thread created partway
+into a lower-priority thread's spin started promptly, well inside the
+spin window. The scheduler is fine; the effect is real.
 
 ### 7.3 The footgun: `PTHREAD_MUTEX_DEFAULT` is not a protocol
 
 This is the bug that cost the most debugging time, and the reason this
-section exists. The first version of the probe measured ~100 ms for
-*both* configs — priority inheritance appeared to do nothing. The cause
-was one constant in `run_priority_scenario` (`probe/probe.c`):
+section exists. The first version of the probe reported essentially the
+same wait for *both* configs — priority inheritance appeared to do
+nothing. The cause was one constant in `run_priority_scenario`
+(`probe/probe.c`):
 
 ```c
 /* NOTE: the "plain" protocol is PTHREAD_PRIO_NONE (=1). Do NOT use
  * PTHREAD_MUTEX_DEFAULT here: it is a mutex *type* constant whose
  * value (0) collides with PTHREAD_PRIO_INHERIT (also 0), so the
  * "plain" config silently got priority inheritance — both configs
- * measured ~100 ms until this was caught (see schedtest). */
+ * measured the same until this was caught (see schedtest). */
 int protocols[2] = { PTHREAD_PRIO_NONE, PTHREAD_PRIO_INHERIT };
 ```
 
 Verified in the QNX 8.0 headers
-(`/home/hatch/qnx800/target/qnx/usr/include/pthread.h`):
+(`<qnx_root>/target/qnx/usr/include/pthread.h`):
 
 ```c
 #define PTHREAD_PRIO_INHERIT    0    /* line 160 */
@@ -455,21 +443,20 @@ found, and they are worth knowing because they are the first things
 you will suspect:
 
 - *Maybe QNX preemption is broken under TCG?* No — the `schedtest`
-  diagnostic above proves a higher-priority thread preempts within
-  0.7 ms.
+  diagnostic above proves a higher-priority thread preempts promptly,
+  well inside a lower-priority thread's spin.
 - *Maybe `pthread_setschedparam` is failing silently?* No — the
   probe's scheduling self-check shows all three workers at their
   intended priorities.
 
 And one more implementation detail that matters: the worker threads
 are created **once per mutex config and reused for every trial**,
-woken with semaphores. `pthread_create` under QEMU TCG takes ~100 ms
-before the new thread first runs — longer than low's whole 100 ms
-hold — so with per-trial creation the hog started only after low had
-finished, and no inversion was ever observed. Pre-created threads wake
-in ~20 ms, which fits the windows. If you reimplement this experiment
-and see no inversion, check thread creation latency before doubting
-the scheduler.
+woken with semaphores. Under QEMU TCG, creating a thread takes long
+enough that with per-trial creation the hog did not start until low had
+already finished, and no inversion was ever observed. Pre-created
+threads wake quickly enough to fit the windows. If you reimplement this
+experiment and see no inversion, check thread creation latency before
+doubting the scheduler.
 
 ---
 
@@ -484,16 +471,14 @@ does not.
 ./qrtbench run --quick --scenarios timer --period-us 1000
 ```
 
-A 1 ms timer period **does not work under QEMU TCG on this host**,
-and it is not a QNX problem. Measured three times, with and without
-host `nice -10` and with a stripped-down loop: mean lateness
-**10.7–16.5 ms**, p50 13.4–18.8 ms, ~1,500–1,960 of 2,000 wakeups miss
-the deadline (up to 98%). The distribution is bimodal (~20% of
-wakeups ~0.4–1.2 ms late, ~80% ~12–25 ms late). Best understanding:
-the per-wakeup `sigwait` cycle costs ~1 ms under TCG, so at a 1 ms
-period the loop can never recover a phase offset, while at 10 ms there
-is slack to catch up. On real hardware or under KVM the 1 ms period is
-expected to behave. This is why the default period is 10 ms.
+A 1 ms timer period **does not keep up under QEMU TCG on the reference
+host**, and it is not a QNX problem. The lateness distribution goes
+bimodal and most wakeups miss the deadline: the per-wakeup `sigwait`
+cycle costs a large part of the period under TCG, so the loop can never
+recover a phase offset, while at 10 ms there is slack to catch up. On
+real hardware or under KVM the 1 ms period is expected to behave. This
+is why the default period is 10 ms. Your own report will show the miss
+rate and the two humps in the histogram.
 
 ### 8.2 Run one scenario at a time
 
@@ -504,8 +489,8 @@ expected to behave. This is why the default period is 10 ms.
 ```
 
 `--quick` reduces iterations and trials. Useful when you are iterating
-on the probe: the full run is ~4 minutes, a quick msg-only run is
-under a minute including boot.
+on the probe: the full run is long under TCG, a quick msg-only run is
+much shorter including boot.
 
 ### 8.3 Change a threshold and watch the verdict move
 
@@ -522,8 +507,8 @@ threshold your hardware can actually meet before you commit to one.
 ### 8.4 Run on KVM (if your host has it)
 
 On a host with `/dev/kvm`, RTBench enables KVM automatically — no
-flag needed. Compare the timer p99 against the TCG numbers above.
-That comparison is the single most informative experiment in this
+flag needed. Compare the timer p99 against the same run on the TCG
+host. That comparison is the single most informative experiment in this
 codelab: it separates "QNX behavior" from "emulation behavior".
 
 ---
@@ -535,10 +520,10 @@ codelab: it separates "QNX behavior" from "emulation behavior".
 | `qcc` reports no license | `HOME` is not `/root` | Source `qnxsdp-env.sh`, run QNX commands with `HOME=/root` (§2.5). RTBench does this for you. |
 | `doctor` fails on `mkqnximage` / `mkifs` | SDP 8.0 not installed, or `qnx_root` in `qrtbench.json` points elsewhere | Install SDP 8.0 (§2.3); set `qnx_root` to your install path. |
 | Timer verdict FAIL, everything else PASS | TCG phase lag (§6.3) | Not a QNX problem. Re-run (it varies run to run), free host RAM, or move to a KVM host. Do not "fix" it by loosening the threshold without saying so. |
-| 1 ms period: ~98% deadline misses | TCG `sigwait` cycle cost (§8.1) | Use the 10 ms default under TCG; try 1 ms again on KVM or real hardware. |
-| M3 shows ~100 ms for both configs | `PTHREAD_MUTEX_DEFAULT` passed as the protocol (§7.3) | Use `PTHREAD_PRIO_NONE` for the plain config. |
-| M3 shows no inversion at all | Threads created per trial; `pthread_create` under TCG takes ~100 ms | Create workers once, wake them with semaphores (§7.3). |
-| Run is very slow / QEMU seems stuck | Host RAM pressure; guest needs 512 MB | Close other work, check `free -m`; the reference host had 411 MB free and still completed runs, but slowly. |
+| 1 ms period: most wakeups miss | TCG `sigwait` cycle cost (§8.1) | Use the 10 ms default under TCG; try 1 ms again on KVM or real hardware. |
+| M3 shows the same wait for both configs | `PTHREAD_MUTEX_DEFAULT` passed as the protocol (§7.3) | Use `PTHREAD_PRIO_NONE` for the plain config. |
+| M3 shows no inversion at all | Threads created per trial; thread creation under TCG is slow | Create workers once, wake them with semaphores (§7.3). |
+| Run is very slow / QEMU seems stuck | Host RAM pressure; guest needs 512 MB | Close other work, check `free -m`. |
 | `run` exits 2 / no `QRTBENCH-JSON` lines | QEMU did not boot or the probe did not run | Check `results/run-<stamp>.log` — the full serial log is there, including the QNX boot messages. |
 
 ---
@@ -547,8 +532,8 @@ codelab: it separates "QNX behavior" from "emulation behavior".
 
 - A repeatable way to answer "is my QNX system deterministic?" with
   numbers: timer jitter distributions, message-passing latency,
-  a 6× priority-inheritance demonstration, and load interference —
-  all from one command.
+  a priority-inheritance demonstration, and load interference — all
+  from one command.
 - The judgment to read those numbers: distributions and relative
   comparisons under TCG, absolute values only on KVM or hardware.
 - Two real bugs found the hard way, so you do not have to find them

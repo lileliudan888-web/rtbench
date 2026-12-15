@@ -46,12 +46,12 @@
 #define HIST_BINS 20
 #define DEFAULT_ITERS      10000
 #define DEFAULT_M4_ITERS    4000
-/* Default 10 ms period: a 1 ms period under QEMU TCG shows ~13-15 ms
- * lateness on ~80% of wakeups (measured; the per-wakeup sigwait cycle
- * costs ~1 ms under TCG, so the loop never catches up). At 10 ms the
- * same test measures 0.6 ms mean lateness. Use --period-us 1000 to
- * reproduce the 1 ms case; on real hardware or under KVM it is
- * expected to behave. */
+/* Default 10 ms period: at 1 ms under QEMU TCG the per-wakeup sigwait
+ * cycle costs a large part of the period, so the loop never catches up
+ * and most wakeups come out late (a bimodal lateness distribution). At
+ * 10 ms there is slack to catch up. Use --period-us 1000 to reproduce
+ * the 1 ms case; on real hardware or under KVM it is expected to
+ * behave. */
 #define DEFAULT_PERIOD_US   10000
 #define DEFAULT_TRIALS        20
 #define TIMER_SIGNAL       SIGALRM
@@ -300,9 +300,9 @@ static int64_t ts_to_ns(const struct timespec *ts)
  *
  * The hot loop is deliberately lean: one sigwait + one ClockCycles() read
  * per wakeup. Per-iteration clock_gettime()/timer_getoverrun() calls were
- * measured to cost ~1 ms of wall time each under QEMU TCG, which is the
- * whole period at 1 ms — the loop could never catch up and every wakeup
- * looked ~13 ms late. Overruns are read once at the end; the monotonic
+ * measured to cost a large slice of wall time each under QEMU TCG — the
+ * whole period at 1 ms — so the loop could never catch up and every wakeup
+ * came out late. Overruns are read once at the end; the monotonic
  * cross-check is a single start/end drift measurement. */
 static int run_timer_loop(timer_ctx_t *ctx)
 {
@@ -591,12 +591,12 @@ static void run_msg_scenario(int iters)
 
 /*
  * Worker threads are created ONCE per mutex config and reused for every
- * trial, because pthread_create under QEMU TCG takes ~100 ms before the
- * new thread first runs — longer than the low thread's whole hold. With
- * per-trial creation the hog started only after the low thread had
- * finished, so no inversion was ever observed (both configs measured
- * ~100 ms, the hold time alone). Pre-created threads are woken per
- * trial with semaphores (wakeup ~20 ms, fits the windows).
+ * trial, because pthread_create under QEMU TCG can take longer than the low
+ * thread's whole hold before the new thread first runs. With per-trial
+ * creation the hog started only after the low thread had finished, so no
+ * inversion was ever observed (both configs reported the hold time alone).
+ * Pre-created threads are woken per trial with semaphores, quickly enough
+ * to fit the windows.
  *
  * Per trial, main:
  *   1. posts sem_low_go  -> low locks the mutex, posts sem_holding
@@ -604,9 +604,9 @@ static void run_msg_scenario(int iters)
  *   3. hog spins 500 ms (prio 8); high blocks on the mutex (prio 10)
  *   4. waits for all three sem_*_done
  * Plain mutex: low (prio 5) is starved by the hog until the hog
- * finishes; high waits ~500 ms. PI mutex: low inherits prio 10 when
- * high blocks, preempts the hog, finishes its 100 ms hold; high waits
- * ~100 ms.
+ * finishes; high waits out the hog's 500 ms spin. PI mutex: low inherits
+ * prio 10 when high blocks, preempts the hog, finishes its 100 ms hold;
+ * high waits only the hold.
  */
 
 typedef struct {
@@ -739,7 +739,7 @@ static void run_priority_scenario(int trials)
      * PTHREAD_MUTEX_DEFAULT here: it is a mutex *type* constant whose
      * value (0) collides with PTHREAD_PRIO_INHERIT (also 0), so the
      * "plain" config silently got priority inheritance — both configs
-     * measured ~100 ms until this was caught (see schedtest). */
+     * measured the same until this was caught (see schedtest). */
     int protocols[2] = { PTHREAD_PRIO_NONE, PTHREAD_PRIO_INHERIT };
     int cfg, t;
 
